@@ -1,0 +1,7 @@
+#!/bin/sh
+# Answers git's prompts, and only for github.com.
+case "$1" in
+  "Username for 'https://github.com"*) echo x-access-token ;;
+  "Password for 'https://x-access-token@github.com'"*) printf '%s\n' "$GITHUB_PLUGIN_TOKEN" ;;
+  *) exit 1 ;;
+esac

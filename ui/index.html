@@ -1,0 +1,41 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>GitHub</title></head>
+<body>
+  <span class="lerd-label">Token GitHub</span>
+  <form id="tf" class="lerd-toolbar">
+    <input id="token" type="password" autocomplete="off" placeholder="github_pat_...">
+    <button class="primary">Simpan</button>
+    <span id="saved" class="lerd-pill"></span>
+  </form>
+  <p class="lerd-muted">Diperlukan untuk repository private. Kosongkan lalu Simpan untuk menghapus.</p>
+  <span class="lerd-label">Proyek</span>
+  <div class="lerd-toolbar"><button id="check">Cek semua ke GitHub</button></div>
+  <div id="sites"></div>
+  <script src="lerd.js"></script>
+  <script src="app.js"></script>
+  <script>
+    const saved = document.getElementById('saved');
+    const show = (r) => {
+      saved.textContent = r.saved ? 'tersimpan' : 'belum ada';
+      saved.className = 'lerd-pill ' + (r.saved ? 'ok' : 'warn');
+    };
+    call('token').then(show).catch((e) => { saved.textContent = e.message; });
+    document.getElementById('tf').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = document.getElementById('token');
+      try { show(await call('token', { method: 'POST', body: { token: input.value } })); input.value = ''; }
+      catch (err) { saved.textContent = err.message; }
+    });
+    const cards = [];
+    call('sites').then((names) => {
+      for (const name of names) cards.push(siteCard(document.getElementById('sites'), name));
+    }).catch((e) => { document.getElementById('sites').textContent = e.message; });
+    document.getElementById('check').addEventListener('click', async (e) => {
+      e.target.disabled = true;
+      for (const card of cards) await card.refresh(true);
+      e.target.disabled = false;
+    });
+  </script>
+</body>
+</html>

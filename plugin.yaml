@@ -1,0 +1,44 @@
+api_version: 1
+name: github
+lerd: ">=2.0"
+platforms: [linux]
+version: 0.1.0
+description: Connect each site to its GitHub repository and pull changes
+docs: DOCS.md
+icon: ui/icon.svg
+requires: [git, python3]
+
+commands:
+  - {name: status, usage: "Show Git status of a site: github:status [site]", run: bin/status}
+  - {name: pull, usage: "Pull from GitHub (fast-forward only): github:pull [site]", run: bin/pull}
+  - {name: connect, usage: "Connect a site to a repository: github:connect <url> [site]", run: bin/connect}
+  - {name: token, usage: Save your GitHub token (asked without echo), run: bin/token}
+
+site_commands:
+  - {name: status, label: Git status, description: Check GitHub for new commits, run: bin/status}
+  - {name: pull, label: Git pull, description: Pull from GitHub (fast-forward only), run: bin/pull}
+
+mcp:
+  skill: SKILL.md
+  tools:
+    - name: status
+      description: Fetch from GitHub and report a lerd site's branch, ahead/behind and local changes
+      input_schema: {type: object, required: [site], properties: {site: {type: string}}}
+      run: bin/status
+      timeout: 5m
+    - name: pull
+      description: Fast-forward a lerd site's current branch from GitHub
+      input_schema: {type: object, required: [site], properties: {site: {type: string}}}
+      run: bin/pull
+      timeout: 5m
+
+api:
+  - {path: sites, methods: [GET], run: bin/sites, loopback_only: true}
+  - {path: status, methods: [GET], run: bin/status, loopback_only: true, timeout: 5m}
+  - {path: pull, methods: [POST], run: bin/pull, loopback_only: true, timeout: 5m}
+  - {path: connect, methods: [POST], run: bin/connect, loopback_only: true, timeout: 5m}
+  - {path: token, methods: [GET, POST], run: bin/token, loopback_only: true}
+
+ui:
+  page: {title: GitHub, icon: ui/icon.svg, entry: ui/index.html}
+  site_tab: {title: GitHub, entry: ui/site.html}

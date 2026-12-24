@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""One entry point for every surface of the lerd github plugin."""
+import getpass
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+
+SURFACE = os.environ.get("LERD_SURFACE", "cli")
+DATA = os.environ.get("LERD_PLUGIN_DATA", "")
+TOKEN_FILE = os.path.join(DATA, "token")
+REPO_URL = re.compile(
+    r"^(https://github\.com/|git@github\.com:)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?(\.git)?$"
+)
+
+
+class Fail(Exception):
+    pass
+
+
+def token():
+    try:
+        with open(TOKEN_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def save_token(value):
+    value = value.strip()
+    if not value:
+        if os.path.exists(TOKEN_FILE):
+            os.remove(TOKEN_FILE)
+        return
+    if not re.match(r"^[A-Za-z0-9_]{20,255}$", value):
+        raise Fail("That does not look like a GitHub token.")
+    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(value)
+
+
+def git(path, *args, auth=False, check=True):
+    """Run git. The token is only handed to commands that talk to GitHub."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+    env.pop("LERD_API_TOKEN", None)
+    cmd = ["git", "-C", path]
+    if auth:
+        # Repository hooks must never see the token.
+        cmd += ["-c", "core.hooksPath=/dev/null"]
+        if token():
+            cmd += ["-c", "credential.helper="]
+            env["GIT_ASKPASS"] = os.path.join(os.path.dirname(os.path.abspath(__file__)), "askpass")
+            env["GITHUB_PLUGIN_TOKEN"] = token()
+    p = subprocess.run(cmd + list(args), env=env, capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL)
+    if check and p.returncode:
+        msg = re.sub(r"//[^/@\s]+@", "//", (p.stderr or p.stdout).strip())
+        if re.search(r"could not read Username|Authentication failed|Repository not found", msg):
+            msg += "\n\nGitHub refused access. Save a token that can read this repository."
+        raise Fail(msg)
+    return p.stdout.strip()
+
+
+def api_sites():
+    req = urllib.request.Request(
+        os.environ["LERD_API_URL"] + "/api/sites",
+        headers={"X-Lerd-Plugin-Token": os.environ["LERD_API_TOKEN"]},
+    )
+    with urllib.request.urlopen(req, timeout=20) as res:
+        data = json.load(res)
+    return data if isinstance(data, list) else data.get("sites", [])
+
+
+def resolve(name):
+    """Return (site name, folder) for the site this call is about."""
+    env_site, env_path = os.environ.get("LERD_SITE"), os.environ.get("LERD_SITE_PATH")
+    if SURFACE == "site_command":
+        return env_site, os.getcwd()  # a worktree's folder when one is picked
+    if env_path and (not name or name == env_site):
+        return env_site, env_path
+    for s in api_sites():
+        if s.get("name") == name:
+            return name, s["path"]
+    raise Fail("Unknown site: %s" % name if name else "Say which site, or run inside one.")
+
+
+def is_repo(path):
+    return os.path.exists(os.path.join(path, ".git"))
+
+
+def status(name, path, fetch=True):
+    out = {"site": name, "git": is_repo(path)}
+    if not out["git"]:
+        return out
+    out["branch"] = git(path, "branch", "--show-current", check=False)
+    out["remote"] = re.sub(r"//[^/@]+@", "//",
+                           git(path, "remote", "get-url", "origin", check=False))
+    out["changes"] = len(git(path, "status", "--porcelain", check=False).splitlines())
+    if fetch and out["remote"]:
+        try:
+            git(path, "fetch", "--prune", "origin", auth=True)
+            out["fetched"] = True
+        except Fail as e:
+            out["error"] = str(e)
+    counts = git(path, "rev-list", "--left-right", "--count", "HEAD...@{u}", check=False).split()
+    if len(counts) == 2:
+        out["ahead"], out["behind"] = int(counts[0]), int(counts[1])
+    return out
+
+
+def pull(name, path):
+    if not is_repo(path):
+        raise Fail("This site is not a Git repository yet. Connect it first.")
+    branch = git(path, "branch", "--show-current")
+    if not branch:
+        raise Fail("The site is on a detached HEAD; switch to a branch first.")
+    if not git(path, "remote", "get-url", "origin", check=False):
+        raise Fail("No origin remote. Connect the site to a repository first.")
+    git(path, "fetch", "--prune", "origin", auth=True)
+    upstream = "refs/remotes/origin/" + branch
+    if not git(path, "rev-parse", "--verify", "--quiet", upstream, check=False):
+        raise Fail("Branch %s does not exist on GitHub." % branch)
+    before = git(path, "rev-parse", "HEAD")
+    git(path, "merge", "--ff-only", upstream)
+    after = git(path, "rev-parse", "HEAD")
+    if before == after:
+        return "%s: already up to date (%s)." % (name, branch)
+    log = git(path, "log", "--oneline", "%s..%s" % (before, after)).splitlines()
+    files = git(path, "diff", "--name-only", before, after).splitlines()
+    text = "%s: pulled %d commit(s) into %s, %d file(s) changed.\n" % (
+        name, len(log), branch, len(files))
+    text += "\n".join(log[:20])
+    todo = []
+    if "composer.lock" in files:
+        todo.append("composer.lock changed: run composer install")
+    if any(f in ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock") for f in files):
+        todo.append("JS lock file changed: install packages and rebuild assets")
+    if any(f.startswith("database/migrations/") for f in files):
+        todo.append("migrations changed: snapshot the database, then run php artisan migrate")
+    if todo:
+        text += "\n\nNext steps:\n- " + "\n- ".join(todo)
+    return text
+
+
+def connect(name, path, url):
+    url = url.strip()
+    if not REPO_URL.match(url):
+        raise Fail("Use a URL like https://github.com/owner/repo")
+    if is_repo(path):
+        had = git(path, "remote", "get-url", "origin", check=False)
+        git(path, "remote", "set-url" if had else "add", "origin", url)
+        git(path, "fetch", "--prune", "origin", auth=True)
+        branch = git(path, "branch", "--show-current")
+        if git(path, "rev-parse", "--verify", "--quiet", "origin/" + branch, check=False):
+            git(path, "branch", "--set-upstream-to=origin/" + branch)
+        return "%s: connected to %s." % (name, url)
+    # A plain folder: adopt the repository's history without touching any file.
+    git(path, "init", "--quiet")
+    try:
+        git(path, "remote", "add", "origin", url)
+        git(path, "fetch", "origin", auth=True)
+        head = git(path, "ls-remote", "--symref", "origin", "HEAD", auth=True)
+        m = re.search(r"ref: refs/heads/(\S+)\s+HEAD", head)
+        if not m:
+            raise Fail("That repository is empty.")
+        branch = m.group(1)
+        git(path, "symbolic-ref", "HEAD", "refs/heads/" + branch)
+        git(path, "reset", "--quiet", "origin/" + branch)
+        git(path, "branch", "--set-upstream-to=origin/" + branch)
+    except Fail:
+        shutil.rmtree(os.path.join(path, ".git"))  # only the one made above
+        raise
+    n = len(git(path, "status", "--porcelain").splitlines())
+    return "%s: connected to %s (%s). Files were not changed; %d differ from GitHub." % (
+        name, url, branch, n)
+
+
+def describe(s):
+    if not s["git"]:
+        return "%s: not a Git repository." % s["site"]
+    text = "%s: branch %s, remote %s\n%d local change(s)" % (
+        s["site"], s["branch"] or "(detached)", s["remote"] or "(none)", s["changes"])
+    if "ahead" in s:
+        text += ", %d ahead, %d behind" % (s["ahead"], s["behind"])
+    if s.get("error"):
+        text += "\n" + s["error"]
+    return text
+
+
+def run_api(action):
+    query = dict(urllib.parse.parse_qsl(os.environ.get("LERD_QUERY", "")))
+    method = os.environ.get("LERD_METHOD", "GET")
+    if action == "token":
+        if method == "POST":
+            save_token(json.load(sys.stdin).get("token", ""))
+        return {"saved": bool(token())}
+    if action == "sites":
+        return [s["name"] for s in api_sites()]
+    body = json.load(sys.stdin) if method == "POST" else {}
+    name, folder = resolve(query.get("site"))
+    if action == "status":
+        return status(name, folder, fetch=query.get("fetch") == "1")
+    if action == "pull":
+        return {"message": pull(name, folder)}
+    return {"message": connect(name, folder, body.get("url", ""))}
+
+
+def main():
+    # Each wrapper in bin/ passes its action as the first argument.
+    action, args = sys.argv[1], sys.argv[2:]
+    if SURFACE == "api":
+        print(json.dumps(run_api(action)))
+        return
+    if action == "token":
+        save_token(getpass.getpass("GitHub token (empty removes it): "))
+        print("Token saved." if token() else "Token removed.")
+        return
+    url = ""
+    if SURFACE == "mcp":
+        wanted = json.load(sys.stdin).get("site")
+    else:
+        if action == "connect":
+            if not args:
+                raise Fail("usage: lerd github:connect <url> [site]")
+            url, args = args[0], args[1:]
+        wanted = args[0] if args else None
+    name, folder = resolve(wanted)
+    if action == "status":
+        print(describe(status(name, folder)))
+    elif action == "pull":
+        print(pull(name, folder))
+    else:
+        print(connect(name, folder, url))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Fail, OSError, ValueError) as e:
+        print(e, file=sys.stderr)
+        sys.exit(1)
